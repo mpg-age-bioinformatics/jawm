@@ -120,3 +120,21 @@ The API is stabilizing, but some features and interfaces may evolve before a sta
 ## Credits
 
 The Bioinformatics Core Facility of the Max Planck Institute for Biology of Ageing, Cologne, Germany.
+
+
+## Exported workflow tag provenance
+
+Updated JAWM writes `.commit` and `.jawm-source.json` in the exported workflow
+folder. The JSON stamp records schema version 1, repository URL (without HTTPS
+credentials), requested ref (such as `last-tag`), resolved ref (the actual tag),
+ref type and exact commit. Keep the two files together when copying a run's
+`jawm_rnaseq/` snapshot to another machine or packing it with `studio-pack rnaseq`.
+The packer/importer validate the commit match and preserve the tag for the app UI
+and re-export. No `.git`, CLI log or submodule content is required to read the tag.
+
+`last-tag` chooses the most recently created tag; `latest-tag` chooses the highest
+version-like tag. A tag is recorded only when the selected ref is a tag. Multiple
+tags can share a commit, so `.commit` alone cannot recover which tag was requested.
+Existing run folders without the JSON stamp retain their commit-only provenance.
+Install the updated JAWM package on the machine running the analysis to generate
+new stamps. The workflow itself does not need to parse or generate this file.

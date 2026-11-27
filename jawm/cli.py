@@ -237,6 +237,8 @@ def _resolve_git_to_local(target, cache_root, logger=None):
     CACHE_TTL_SECS = 120  # 2 minutes for "no-ref" freshness
 
     url, ref, subpath = _normalize_git_url(target)
+    requested_ref=ref
+    ref_type="commit" if ref and _looks_like_sha(ref) else "default"
 
     tmp = Path(tempfile.mkdtemp(prefix="jawm_git_"))
     try:
@@ -273,10 +275,15 @@ def _resolve_git_to_local(target, cache_root, logger=None):
             return max(candidates, key=lambda p: p.stat().st_mtime)
 
         def _write_full_sha_marker(dest, full_sha):
-            try:
-                (dest / ".commit").write_text(full_sha + "\n", encoding="utf-8")
-            except Exception:
-                pass  # non-fatal
+            # Persist the selected ref before dropping Git metadata from the export.
+            source_url=url
+            if source_url.startswith(('http://','https://')):
+                parsed=urllib.parse.urlsplit(source_url)
+                source_url=urllib.parse.urlunsplit((parsed.scheme,parsed.netloc.rsplit('@',1)[-1],parsed.path,'',''))
+            record={'schema_version':1,'repository':source_url,'requested_ref':requested_ref,
+                    'resolved_ref':full_sha if ref_type=='commit' else ref,'ref_type':ref_type,'commit':full_sha}
+            (dest / '.jawm-source.json').write_text(json.dumps(record,indent=2)+'\n',encoding='utf-8')
+            (dest / '.commit').write_text(full_sha+'\n',encoding='utf-8')
 
         def _folder_label(user_ref, full_sha):
             """
@@ -398,6 +405,7 @@ def _resolve_git_to_local(target, cache_root, logger=None):
             if logger:
                 logger.info(f"[git] Special token '{stoken}' resolved to tag '{picked}'")
             ref = picked
+            ref_type="tag"
 
         # Santize repo url
         safe_repo = sanitize_repo(url)
@@ -433,8 +441,21 @@ def _resolve_git_to_local(target, cache_root, logger=None):
                         raise RuntimeError("Could not resolve the abbreviated commit.")
             else:
                 # branch/tag
-                _git("fetch", "--filter=blob:none", "--depth=1", "origin", ref, cwd=tmp)
-                sha = _git("rev-parse", "FETCH_HEAD", cwd=tmp).stdout.strip()
+                fetch_ref=ref
+                if ref.startswith('refs/tags/'):
+                    ref=ref[len('refs/tags/'):];ref_type='tag'
+                elif ref.startswith('refs/heads/'):
+                    ref=ref[len('refs/heads/'):];ref_type='branch'
+                if ref_type=='tag':fetch_ref='refs/tags/'+ref
+                _git("fetch", "--filter=blob:none", "--depth=1", "origin", fetch_ref, cwd=tmp)
+                sha = _git("rev-parse", "FETCH_HEAD^{commit}", cwd=tmp).stdout.strip()
+                if ref_type not in ['tag','branch']:
+                    # A commit may have several tags; record only the ref selected by this run.
+                    refs=_git('ls-remote','origin','refs/tags/'+ref,'refs/tags/'+ref+'^{}','refs/heads/'+ref,cwd=tmp).stdout.splitlines()
+                    tag_commits={line.split()[0] for line in refs if len(line.split())==2 and line.split()[1] in ['refs/tags/'+ref,'refs/tags/'+ref+'^{}']}
+                    has_branch=any(len(line.split())==2 and line.split()[1]=='refs/heads/'+ref for line in refs)
+                    if tag_commits and has_branch:raise RuntimeError('Ambiguous workflow ref: specify refs/tags/ or refs/heads/ explicitly.')
+                    ref_type='tag' if sha in tag_commits else 'branch'
 
         else:
             # No ref → try cache freshness before hitting the network
@@ -445,6 +466,10 @@ def _resolve_git_to_local(target, cache_root, logger=None):
                 if age <= CACHE_TTL_SECS:
                     # Fresh → reuse immediately if it already has contents
                     dest = latest_cached
+                    cached_marker=dest/'.commit'
+                    if cached_marker.is_file():
+                        cached_commit=cached_marker.read_text(encoding='utf-8').strip()
+                        if re.fullmatch('[a-f0-9]{40}',cached_commit):_write_full_sha_marker(dest,cached_commit)
                     subpath_norm = (subpath or "").strip("/")
                     if subpath_norm:
                         target_path = dest / os.path.normpath(subpath_norm).replace("\\", "/")
@@ -479,6 +504,9 @@ def _resolve_git_to_local(target, cache_root, logger=None):
                     else:
                         raise RuntimeError("Could not determine default remote HEAD.")
 
+        sha=_rev_parse_commit(sha)
+        if not sha:raise RuntimeError('Could not verify the selected workflow commit.')
+
         # Now that we have the full SHA, compute the destination folder
         label = _folder_label(ref, sha)
         dest = cache_root / safe_repo / label
@@ -496,6 +524,7 @@ def _resolve_git_to_local(target, cache_root, logger=None):
         if not subpath:
             # already exported?
             if any(dest.iterdir()):
+                _write_full_sha_marker(dest,sha)
                 return dest
             # export whole tree
             proc = subprocess.run(
@@ -512,6 +541,7 @@ def _resolve_git_to_local(target, cache_root, logger=None):
         # === Subpath present → return cached result if it already exists ======
         target_path = dest / subpath
         if target_path.exists():
+            _write_full_sha_marker(dest,sha)
             return target_path
 
         # Fast existence probe: does <sha>:<subpath> exist at all?
@@ -2374,10 +2404,8 @@ def main():
             cache_root.mkdir(parents=True, exist_ok=True)
 
             # Handle case where local folder already exists for <repo>@<tag>
-            repo_part = args.module.split("/")[-1]
-            repo_name, sep, ref = repo_part.partition("@")
-            repo_name = repo_name.replace(".git", "")
-            ref = ref or None
+            repository_url,ref,_unused_subpath=_normalize_git_url(args.module)
+            repo_name=re.sub(r'\.git$','',repository_url.rsplit('/',1)[-1])
 
             dst = Path.cwd() / repo_name
             if dst.exists():
@@ -2393,33 +2421,13 @@ def main():
 
                 # Try to resolve commit hash for requested ref/tag
                 try:
-                    ref_commit = None
+                    ref_commit=local_commit
+                    resolved_source=None
                     if ref:
-                        remote_url, _, _ = _normalize_git_url(args.module)
-
-                        # Special tokens: resolve via the same resolver used for initial download
-                        if ref in ("latest-tag", "last-tag"):
-                            try:
-                                resolved_path = Path(_resolve_git_to_local(args.module, cache_root, logger=logger)).resolve()
-                                commit_file2 = (resolved_path / ".commit") if resolved_path.is_dir() else (resolved_path.parent / ".commit")
-                                ref_commit = commit_file2.read_text(encoding="utf-8", errors="ignore").strip() if commit_file2.exists() else None
-                                if not ref_commit:
-                                    logger.error(f"Failed to resolve/verify special token '{ref}' for reuse-check: missing/empty .commit file")
-                                    _errlog_exit(1)
-                            except Exception as e:
-                                logger.error(f"[git] Failed to resolve/verify special token '{ref}' for reuse-check: {e}")
-                                _errlog_exit(1)
-                        else:
-                            result = subprocess.run(
-                                ["git", "ls-remote", remote_url, ref],
-                                capture_output=True, text=True, check=True
-                            )
-                            for line in result.stdout.splitlines():
-                                if line.endswith(f"refs/tags/{ref}") or line.endswith(f"refs/heads/{ref}"):
-                                    ref_commit = line.split()[0]
-                                    break
-                    else:
-                        ref_commit = local_commit  # no tag given → accept current hash
+                        resolved_path=Path(_resolve_git_to_local(args.module,cache_root,logger=logger)).resolve()
+                        source_root=resolved_path if (resolved_path/'.commit').is_file() else resolved_path.parent
+                        ref_commit=(source_root/'.commit').read_text(encoding='utf-8').strip()
+                        resolved_source=source_root/'.jawm-source.json'
 
                     if not ref_commit:
                         logger.error(f"[git] Could not resolve remote ref '{ref}' for {repo_name}")
@@ -2432,6 +2440,10 @@ def main():
                         )
                         logger.error("Please delete or rename the folder and re-run.")
                         _errlog_exit(1)
+
+                    if resolved_source is not None:
+                        shutil.copyfile(resolved_source,dst/'.jawm-source.json')
+                        commit_file.write_text(local_commit+'\n',encoding='utf-8')
 
                     # Matching hash — reuse folder, but continue execution
                     logger.info(f"[git] Local folder '{dst}' already matches requested ref '{ref}' — reusing.")
