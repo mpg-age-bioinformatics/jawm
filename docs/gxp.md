@@ -102,9 +102,9 @@ Changes to the staged version get reported in the log file:
 [2026-07-29 12:31:58] - WARNING - jawm.cli|fastqc :: [git] Local directory modified since export of commit 6c738660
 ```
 
-For example, this warning appears if a file in the locally exported workflow is edited after export. jawm compares file modification times with the `.commit` stamp and logs the first eight characters of the recorded commit. This is a timestamp-based check: it does not list changed files or verify their contents against Git, and the warning does not stop execution.
+For example, this warning appears if a file in the locally exported workflow is edited after export. jawm compares file modification times with the `.jawm-source.json` stamp and logs the first eight characters of the recorded commit. This is a timestamp-based check: it does not list changed files or verify their contents against Git, and the warning does not stop execution.
 
-For module names resolved remotely, jawm now tries HTTPS first and falls back to SSH if its HTTPS probe fails. Record the repository URL and resolved full commit as well as the invocation. Branches, movable tags and selectors such as `@latest-tag` can resolve differently later; retain the staged workflow and `.commit` file for the actual run.
+For module names resolved remotely, jawm now tries HTTPS first and falls back to SSH if its HTTPS probe fails. Record the repository URL and resolved full commit as well as the invocation. Branches, movable tags and selectors such as `@latest-tag` can resolve differently later; retain the staged workflow and `.jawm-source.json` file for the actual run.
 
 ## Environment log
 

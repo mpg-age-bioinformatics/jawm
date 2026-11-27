@@ -10,10 +10,11 @@ Covers:
   ✅ Safety guard (existing repo with mismatched commit)
   ✅ Missing file handling (graceful fail)
   ✅ Cache reuse verification
-  ✅ .git removed and .commit exists after clone
+  ✅ .git removed and .jawm-source.json exists after clone
 """
 
 import os
+import json
 import subprocess
 import tempfile
 import time
@@ -91,14 +92,15 @@ def run_jawm(target: str, expect_fail: bool = False, clean_dir=True):
     else:
         assert result.returncode == 0, f"Expected success, got {result.returncode}"
 
-    # Verify .commit and .git correctness if success
+    # Verify .jawm-source.json and .git correctness if success
     if not expect_fail:
         for repo_dir in work_dir.rglob("jawm_git_test"):
             if repo_dir.is_dir():
-                commit_file = repo_dir / ".commit"
+                commit_file = repo_dir / ".jawm-source.json"
                 assert commit_file.exists(), f"{commit_file} missing!"
+                assert len(json.loads(commit_file.read_text())["commit"]) == 40
                 assert not (repo_dir / ".git").exists(), f"{repo_dir} still has .git!"
-                print(f"   ✅ Verified .commit exists and .git removed in {repo_dir}")
+                print(f"   ✅ Verified .jawm-source.json exists and .git removed in {repo_dir}")
 
     print("✅ OK")
 
@@ -164,18 +166,20 @@ try:
     work_dir = TEST_ROOT / safe_label
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    # Clone once to create the .commit
+    # Clone once to create the .jawm-source.json
     run_jawm(f"{REMOTE_REPO}@v1.0.0", expect_fail=False, clean_dir=True)
 
     # Inject fake commit in the reused folder
-    commit_file = work_dir / "jawm_git_test" / ".commit"
+    commit_file = work_dir / "jawm_git_test" / ".jawm-source.json"
     if commit_file.exists():
-        current = commit_file.read_text().strip()
+        record = json.loads(commit_file.read_text())
+        current = record["commit"]
         fake_sha = "0000000000000000000000000000000000000000"
-        commit_file.write_text(fake_sha + "\n")
+        record["commit"] = fake_sha
+        commit_file.write_text(json.dumps(record) + "\n")
         print(f"🧩 Injected fake commit into {commit_file} (was {current[:10]}...)")
     else:
-        raise RuntimeError(f".commit not found at {commit_file}")
+        raise RuntimeError(f".jawm-source.json not found at {commit_file}")
 
     # Run again — must fail due to mismatch
     run_jawm(f"{REMOTE_REPO}@v1.0.0", expect_fail=True, clean_dir=False)
@@ -213,7 +217,7 @@ for token in ("latest-tag", "last-tag"):
     try:
         target = f"{REMOTE_REPO}@{token}"
 
-        # First run: clean dir, should succeed and create local repo folder + .commit
+        # First run: clean dir, should succeed and create local repo folder + .jawm-source.json
         run_jawm(target, expect_fail=False, clean_dir=True)
 
         # Second run: DO NOT clean dir, should reuse and succeed

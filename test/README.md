@@ -4,7 +4,10 @@ This script (`base_test.py`) can validate the core functionalities of **jawm (Ju
 
 Git action on every commit runs and validate for the local backend. Utilizing the `jawm` command, the base tests can be executed with different **manager**.
 
-CI also runs a small supporting CLI regression suite from `cli_regression_test.py`.
+CI also runs the CLI regression suite from `cli_regression_test.py` and local Git
+provenance checks from `source_provenance_test.py`. Run the latter with
+`python3 test/source_provenance_test.py`; it checks JSON stamps, cache refresh,
+ref verification, and modification warnings without remote services.
 
 ## `local` Execution
 

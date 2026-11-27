@@ -225,6 +225,26 @@ def _git(*args, cwd=None, check=True):
     return r
 
 
+def _read_source_commit(source_file):
+    """Read the full commit SHA from an exported workflow's provenance stamp."""
+    record = json.loads(Path(source_file).read_text(encoding="utf-8"))
+    commit = record.get("commit") if isinstance(record, dict) else None
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+        raise ValueError(f"Invalid or missing commit in {source_file}")
+    return commit.lower()
+
+
+def _find_source_stamp(path):
+    """Locate provenance for a workflow, including nested file/directory targets."""
+    path = Path(path).resolve()
+    directory = path if path.is_dir() else path.parent
+    for parent in (directory, *directory.parents):
+        stamp = parent / ".jawm-source.json"
+        if stamp.is_file():
+            return stamp
+    raise FileNotFoundError(f"No .jawm-source.json found for {path}")
+
+
 def _resolve_git_to_local(target, cache_root, logger=None):
     """
     Resolve a git target to a local cached folder or subpath.
@@ -274,7 +294,7 @@ def _resolve_git_to_local(target, cache_root, logger=None):
                 return None
             return max(candidates, key=lambda p: p.stat().st_mtime)
 
-        def _write_full_sha_marker(dest, full_sha):
+        def _write_source_stamp(dest, full_sha):
             # Persist the selected ref before dropping Git metadata from the export.
             source_url=url
             if source_url.startswith(('http://','https://')):
@@ -283,7 +303,8 @@ def _resolve_git_to_local(target, cache_root, logger=None):
             record={'schema_version':1,'repository':source_url,'requested_ref':requested_ref,
                     'resolved_ref':full_sha if ref_type=='commit' else ref,'ref_type':ref_type,'commit':full_sha}
             (dest / '.jawm-source.json').write_text(json.dumps(record,indent=2)+'\n',encoding='utf-8')
-            (dest / '.commit').write_text(full_sha+'\n',encoding='utf-8')
+            # Remove the obsolete stamp when refreshing older cache entries.
+            (dest / '.commit').unlink(missing_ok=True)
 
         def _folder_label(user_ref, full_sha):
             """
@@ -466,21 +487,20 @@ def _resolve_git_to_local(target, cache_root, logger=None):
                 if age <= CACHE_TTL_SECS:
                     # Fresh → reuse immediately if it already has contents
                     dest = latest_cached
-                    cached_marker=dest/'.commit'
-                    if cached_marker.is_file():
-                        cached_commit=cached_marker.read_text(encoding='utf-8').strip()
-                        if re.fullmatch('[a-f0-9]{40}',cached_commit):_write_full_sha_marker(dest,cached_commit)
-                    subpath_norm = (subpath or "").strip("/")
-                    if subpath_norm:
-                        target_path = dest / os.path.normpath(subpath_norm).replace("\\", "/")
-                        if target_path.exists():
-                            return target_path
-                    if any(dest.iterdir()):
-                        return dest
-                    # Empty dir (rare). Try to read .commit for SHA; otherwise fetch below.
-                    marker = dest / ".commit"
-                    if marker.exists():
-                        sha = marker.read_text(encoding="utf-8").strip()
+                    try:
+                        cached_commit = _read_source_commit(dest / '.jawm-source.json')
+                    except (OSError, ValueError):
+                        # Re-resolve old or malformed cache entries from Git.
+                        pass
+                    else:
+                        _write_source_stamp(dest, cached_commit)
+                        subpath_norm = (subpath or "").strip("/")
+                        if subpath_norm:
+                            target_path = dest / os.path.normpath(subpath_norm).replace("\\", "/")
+                            if target_path.exists():
+                                return target_path
+                        elif any(dest.iterdir()):
+                            return dest
 
             if not sha:
                 # Fetch default refs to learn current default-branch commit
@@ -524,7 +544,7 @@ def _resolve_git_to_local(target, cache_root, logger=None):
         if not subpath:
             # already exported?
             if any(dest.iterdir()):
-                _write_full_sha_marker(dest,sha)
+                _write_source_stamp(dest,sha)
                 return dest
             # export whole tree
             proc = subprocess.run(
@@ -535,13 +555,13 @@ def _resolve_git_to_local(target, cache_root, logger=None):
                 raise RuntimeError(f"git archive failed: {proc.stderr.decode().strip() or proc.stdout.decode().strip()}")
             with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
                 tf.extractall(path=dest)
-            _write_full_sha_marker(dest, sha)
+            _write_source_stamp(dest, sha)
             return dest
 
         # === Subpath present → return cached result if it already exists ======
         target_path = dest / subpath
         if target_path.exists():
-            _write_full_sha_marker(dest,sha)
+            _write_source_stamp(dest,sha)
             return target_path
 
         # Fast existence probe: does <sha>:<subpath> exist at all?
@@ -586,7 +606,7 @@ def _resolve_git_to_local(target, cache_root, logger=None):
                 raise RuntimeError(f"git show failed: {r.stderr.decode().strip() or r.stdout.decode().strip()}")
             with open(target_path, "wb") as f:
                 f.write(r.stdout)
-            _write_full_sha_marker(dest, sha)
+            _write_source_stamp(dest, sha)
             return target_path
 
         # --- Tree (directory) -------------------------------------------------
@@ -603,7 +623,7 @@ def _resolve_git_to_local(target, cache_root, logger=None):
                 )
             with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
                 tf.extractall(path=dest)
-            _write_full_sha_marker(dest, sha)
+            _write_source_stamp(dest, sha)
             return target_path
 
         raise RuntimeError(f"Unsupported git object type for {subpath!r}: {objtype}")
@@ -2411,13 +2431,13 @@ def main():
             if dst.exists():
                 logger.info(f"Found existing local folder: {dst}")
 
-                commit_file = dst / ".commit"
-                if not commit_file.exists():
-                    logger.error(f"[git] Local folder '{dst}' exists but is missing .commit — cannot verify tag/ref.")
+                source_file = dst / ".jawm-source.json"
+                try:
+                    local_commit = _read_source_commit(source_file)
+                except (OSError, ValueError) as e:
+                    logger.error(f"[git] Local folder '{dst}' has missing or invalid .jawm-source.json — cannot verify tag/ref: {e}")
                     logger.error("Please delete or rename the folder and re-run.")
                     _errlog_exit(1)
-
-                local_commit = commit_file.read_text(encoding="utf-8", errors="ignore").strip()
 
                 # Try to resolve commit hash for requested ref/tag
                 try:
@@ -2425,9 +2445,8 @@ def main():
                     resolved_source=None
                     if ref:
                         resolved_path=Path(_resolve_git_to_local(args.module,cache_root,logger=logger)).resolve()
-                        source_root=resolved_path if (resolved_path/'.commit').is_file() else resolved_path.parent
-                        ref_commit=(source_root/'.commit').read_text(encoding='utf-8').strip()
-                        resolved_source=source_root/'.jawm-source.json'
+                        resolved_source = _find_source_stamp(resolved_path)
+                        ref_commit = _read_source_commit(resolved_source)
 
                     if not ref_commit:
                         logger.error(f"[git] Could not resolve remote ref '{ref}' for {repo_name}")
@@ -2443,7 +2462,6 @@ def main():
 
                     if resolved_source is not None:
                         shutil.copyfile(resolved_source,dst/'.jawm-source.json')
-                        commit_file.write_text(local_commit+'\n',encoding='utf-8')
 
                     # Matching hash — reuse folder, but continue execution
                     logger.info(f"[git] Local folder '{dst}' already matches requested ref '{ref}' — reusing.")
@@ -2790,16 +2808,19 @@ def main():
     # Distinct exit code so callers/CI can detect reference mismatches
     EXIT_HASH_REFERENCE_MISMATCH = 73
 
-    # Handle already pulled git module with .commit
+    # Handle already pulled git modules using their provenance stamp.
     module_dir = Path(module_path).parent
 
-    commit_file = module_dir.joinpath(".commit")
-    if commit_file.exists():
+    try:
+        source_file = _find_source_stamp(module_dir)
+    except FileNotFoundError:
+        source_file = None
+    if source_file is not None:
         try:
-            commit = commit_file.read_text(encoding="utf-8", errors="ignore").strip()
+            commit = _read_source_commit(source_file)
             logger.info(f"[git] Found git stamp commit: {commit[:8]}")
 
-            commit_mtime = commit_file.stat().st_mtime
+            commit_mtime = source_file.stat().st_mtime
 
             # Calculate latest mtime inside the module directory
             latest_mtime = 0
